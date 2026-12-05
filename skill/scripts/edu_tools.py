@@ -27,7 +27,11 @@ Name registry JSON: {"names": [{"id", "spell": [str | {"s", "ci"}], "means", "ci
 import argparse, json, math, os, re, sys, xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_REGISTRY = os.path.join(HERE, "names.json")
+# The name registry is subject data that sessions update, so it lives in the working
+# folder, not beside this script (the skill folder is read-only once installed).
+# Lookup order: --names, ./names.json, names.json beside this script.
+DEFAULT_REGISTRY = next((p for p in ("names.json", os.path.join(HERE, "names.json")) if os.path.exists(p)),
+                        "names.json")
 
 # ---------------------------------------------------------------- calc
 def par(*rs):
