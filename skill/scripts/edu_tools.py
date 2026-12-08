@@ -19,6 +19,9 @@ Subcommands
   metrics --log LOG.json [--mis MIS.md] [--date "23 Nov"]
                                                    pilot metrics (lost = tracker label or the board's button)
   due / review                                     spaced review (unchanged)
+  hdl synth F.v [--top T]                          what hardware the code infers (FF bits, latches, muxes)
+  hdl sim F.v --top T --show a,b [--cycles N] [--set n=v] [--set-at k:n=v] [--init-zero] [--out-svg W.svg --num V2.3]
+                                                   cycle-by-cycle values (and a timing diagram); needs Yosys
   selftest [--tests tests.json]                    run the hand-labelled test set
 
 Learner model JSON: {"names": {id: meaning}, "general_names": [...], "concepts": {...}, ...}
@@ -116,7 +119,11 @@ def find_names(reg, text):
     for s in sorted(reg["spell_ids"], key=len, reverse=True):
         pairs = reg["spell_ids"][s]
         ci = any(c for _, c in pairs)
-        for m in re.finditer(EDGE_L + re.escape(s) + EDGE_R, text, re.I if ci else 0):
+        # An edge guard only on a side that ends in a letter/digit, so symbol spellings such as
+        # "<=" (Verilog, 8 Dec) still match in "q<=d"; word spellings keep both guards.
+        left = EDGE_L if (s[0].isalnum() or s[0] == "_") else ""
+        right = EDGE_R if (s[-1].isalnum() or s[-1] == "_") else ""
+        for m in re.finditer(left + re.escape(s) + right, text, re.I if ci else 0):
             if any(m.start() < e and m.end() > b for b, e in taken):
                 continue
             taken.append((m.start(), m.end()))
@@ -126,6 +133,23 @@ def find_names(reg, text):
 
 def known_set(model):
     return set(model.get("names", {})), set(model.get("general_names") or FALLBACK_GENERAL)
+
+# Code mode (8 Dec, Verilog track, claude/verilog-tasarim.md 6.3): LABEL_RE only sees upper-case
+# labels, but Verilog keywords and signals are lower case (always, posedge, data_valid). Inside
+# fenced verilog blocks every identifier must be a registry spelling or general vocabulary.
+CODE_BLOCK_RE = re.compile(r"```[ \t]*(?:verilog|systemverilog|sv|v)[ \t]*\n(.*?)```", re.S | re.I)
+VLOG_BLANK_RE = re.compile(r"//[^\n]*|/\*.*?\*/|\"[^\"\n]*\"|\d*\s*'[sS]?[bBoOdDhH]\s*[0-9a-fA-FxXzZ_?]+|`\w+", re.S)
+VLOG_IDENT_RE = re.compile(r"(?<![\w$])\$?[A-Za-z_][A-Za-z0-9_$]*")
+
+def code_identifiers(text):
+    """[(start, end, token)] for identifiers inside fenced verilog blocks, offsets in text.
+    Comments, strings, sized literals (8'hFF) and compiler directives are skipped."""
+    out = []
+    for b in CODE_BLOCK_RE.finditer(text):
+        body = VLOG_BLANK_RE.sub(lambda m: " " * len(m.group(0)), b.group(1))
+        for m in VLOG_IDENT_RE.finditer(body):
+            out.append((b.start(1) + m.start(), b.start(1) + m.end(), m.group(0)))
+    return out
 
 def check_names(model, reg, text, allowed_extra=()):
     """unknown: registry ids he doesn't know; ambiguous: a spelling shared by several ids;
@@ -144,6 +168,10 @@ def check_names(model, reg, text, allowed_extra=()):
         if any(m.start() < e and m.end() > b for b, e in taken): continue
         if m.group(0) in general: continue
         unlisted.add(m.group(0))
+    for start, end, tok in code_identifiers(text):
+        if any(start < e and end > b for b, e in taken): continue
+        if tok in general: continue
+        unlisted.add(tok)
     return {"unknown_names": sorted(unknown), "ambiguous": ambiguous, "unlisted": sorted(unlisted),
             "general_from": "model" if model.get("general_names") else "fallback"}
 
@@ -320,6 +348,7 @@ def gate(model, reg, text, svg=None, prev=None, new=None, declared=None):
     checks = []
     if svg: checks.append("svglint")
     if parse_quantities(text + " " + svgt) and OPS_RE.search(text): checks.append("number-check")
+    if CODE_BLOCK_RE.search(text): checks.append("oracle-check")   # claims about code: hdl synth / hdl sim
     if prev is None and new is None:
         tr = {"transition": None, "problems": ["breadcrumb not given: pass --prev and --next (same value if unchanged)"]}
     else:
@@ -340,6 +369,9 @@ def unit_texts(u):
     for q in ("key_question", "check"):
         if isinstance(u.get(q), dict): t.append(u[q].get("q", ""))
     return " ".join(t)
+
+# Question types of the Verilog design (claude/verilog-tasarim.md 4.1, 5b): O = read, T = design.
+TASK_TYPES = {"O1", "O2", "O3", "O4", "O5", "O6", "O7", "T1", "T2", "T3", "T4"}
 
 def maplint(mp, model, reg):
     known = set(model.get("names", {}))
@@ -369,6 +401,10 @@ def maplint(mp, model, reg):
                 problems.append(f"{u['id']}: text uses '{s}' ({'/'.join(fids)}) before it is introduced")
         known |= set(names)
         seen.add(u["id"])
+        tt = u.get("task_type")   # optional (8 Dec, Verilog track): one type or a list
+        for t in ([tt] if isinstance(tt, str) else (tt or [])):
+            if t not in TASK_TYPES:
+                problems.append(f"{u['id']}: unknown task_type '{t}'")
     if len(ids) != len(set(ids)): problems.append("duplicate unit ids")
     return {"units": len(ids), "problems": problems}
 
@@ -437,6 +473,186 @@ def cmd_review(a):
     with open(a.model, "w", encoding="utf-8") as f:
         json.dump(model, f, ensure_ascii=False, indent=1)
     print(json.dumps({"concept": a.concept, "box": box, "review_due": c["review_due"]}))
+
+# ---------------------------------------------------------------- hdl (8 Dec, Verilog track)
+# The oracle for HDL lessons, as calc is for circuits: every claim about what code infers or
+# how it behaves is checked here first (claude/verilog-tasarim.md 6.3). Runs Yosys: `yosys` on
+# PATH, else `yowasp-yosys` (pip install yowasp-yosys). The yowasp build has no `sim` command,
+# so `hdl sim` uses `sat -seq`: a cycle-by-cycle simulation of synchronous designs. Registers
+# without a reset or initial value start as x unless --init-zero is given.
+import shutil, subprocess, tempfile
+
+FF_TYPES = {"$dff", "$dffe", "$adff", "$adffe", "$sdff", "$sdffe", "$sdffce", "$aldff", "$aldffe",
+            "$dffsr", "$dffsre"}
+LATCH_TYPES = {"$dlatch", "$adlatch", "$dlatchsr"}
+MUX_TYPES = {"$mux", "$pmux", "$bmux"}
+
+def yosys_cmd():
+    for exe in ("yosys", "yowasp-yosys"):
+        if shutil.which(exe): return exe
+    return None
+
+def run_yosys(src, script, timeout=300):
+    """Run a Yosys script on a copy of src in a fresh folder (the pip build runs in a WebAssembly
+    sandbox that sees only its working folder). The script names the copy in.v; other files it
+    writes are read back from that folder by the caller's reader. Returns (log, folder files, err)."""
+    exe = yosys_cmd()
+    if not exe:
+        return None, {}, "no Yosys found: pip install yowasp-yosys"
+    with tempfile.TemporaryDirectory() as d:
+        shutil.copyfile(src, os.path.join(d, "in.v"))
+        r = subprocess.run([exe, "-p", script], capture_output=True, text=True, timeout=timeout, cwd=d)
+        files = {}
+        for f in (os.listdir(d) if r.returncode == 0 else []):
+            if f.endswith(".json"):
+                files[f] = load_json(os.path.join(d, f))
+    log = r.stdout + r.stderr
+    if r.returncode != 0:
+        err = [l.strip() for l in log.splitlines() if "ERROR" in l]
+        return None, {}, (err[0] if err else log.strip().splitlines()[-1] if log.strip() else "yosys failed")
+    return log, files, None
+
+def _param_int(v):
+    try: return int(v, 2) if isinstance(v, str) else int(v)
+    except ValueError: return 0
+
+def hdl_synth(src, top=None):
+    """What hardware the code describes (RTL level, before gate mapping)."""
+    hier = f"hierarchy -check -top {top}" if top else "hierarchy -check -auto-top"
+    log, files, err = run_yosys(src, f"read_verilog in.v; {hier}; proc; opt; wreduce; opt_clean; check; write_json net.json")
+    if err: return {"error": err}
+    nl = files["net.json"]
+    tops = [n for n, m in nl["modules"].items() if _param_int(m.get("attributes", {}).get("top", "0"))]
+    name = tops[0] if tops else next(iter(nl["modules"]))
+    m = nl["modules"][name]
+    ff_bits = latch_bits = 0
+    muxes, other = [], {}
+    for c in m["cells"].values():
+        t, w = c["type"], _param_int(c["parameters"].get("WIDTH", "1"))
+        if t in FF_TYPES: ff_bits += w
+        elif t in LATCH_TYPES: latch_bits += w
+        elif t in MUX_TYPES: muxes.append({"type": t, "width": w})
+        else: other[t] = other.get(t, 0) + 1
+    warnings = sorted({l.strip() for l in log.splitlines() if l.strip().startswith("Warning:")})
+    ports = {p: {"dir": v["direction"], "width": len(v["bits"])} for p, v in m["ports"].items()}
+    return {"top": name, "ports": ports, "flipflop_bits": ff_bits, "latch_bits": latch_bits,
+            "muxes": muxes, "other_cells": dict(sorted(other.items())), "warnings": warnings,
+            "submodules": sorted(n for n in nl["modules"] if n != name)}
+
+SAT_ROW_RE = re.compile(r"^\s*(init|\d+)\s+\\(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$")
+
+def _assign(spec):
+    name, _, val = spec.partition("=")
+    if not name.strip() or not val.strip(): raise ValueError(f"bad assignment '{spec}', use name=value")
+    return name.strip(), val.strip()
+
+def hdl_sim(src, top, cycles, show, sets=(), set_at=(), init_zero=False):
+    """Cycle-by-cycle values. Step 1 is the state before the first clock edge; each later step
+    is after one more edge. sets: 'name=value' for every step; set_at: 'k:name=value'."""
+    log, files, err = run_yosys(src, f"read_verilog in.v; hierarchy -check -top {top}; proc; write_json ports.json")
+    if err: return {"error": err}
+    ports = files["ports.json"]["modules"][top]["ports"]
+    inputs = [p for p, v in ports.items() if v["direction"] == "input"]
+    # An input left free would be chosen by the solver at will: hold every input the caller
+    # did not give at 0, on every step without a --set-at value.
+    given = {_assign(x)[0] for x in sets}
+    given_at = {}
+    for spec in set_at:
+        k, _, rest = spec.partition(":")
+        given_at.setdefault(_assign(rest)[0], set()).add(int(k))
+    defaulted = [p for p in inputs if p not in given]
+    parts = []
+    for p in defaulted:
+        for k in range(1, int(cycles) + 1):
+            if k not in given_at.get(p, set()): parts.append(f"-set-at {k} {p} 0")
+    for spec in sets:
+        n, v = _assign(spec); parts.append(f"-set {n} {v}")
+    for spec in set_at:
+        k, _, rest = spec.partition(":")
+        n, v = _assign(rest); parts.append(f"-set-at {int(k)} {n} {v}")
+    init = "-set-init-zero" if init_zero else "-enable_undef -set-init-undef"
+    script = (f"read_verilog in.v; hierarchy -check -top {top}; proc; opt; "
+              f"sat -seq {int(cycles)} {init} {' '.join(parts)} -show {','.join(show)}")
+    log, _, err = run_yosys(src, script)
+    if err: return {"error": err}
+    if "SAT solving finished - no model found" in log or "SAT proof finished - no model found" in log:
+        return {"error": "the given inputs contradict each other or the design (no model found)"}
+    rows = {}
+    for line in log.splitlines():
+        m = SAT_ROW_RE.match(line)
+        if m and m.group(2) in show:
+            rows.setdefault(m.group(1), {})[m.group(2)] = m.group(5)   # the Bin column keeps x
+    steps = [{"step": int(k), **v} for k, v in sorted(((k, v) for k, v in rows.items() if k != "init"),
+                                                      key=lambda kv: int(kv[0]))]
+    if not steps:
+        return {"error": "no values in the solver output; check the signal names in --show"}
+    return {"top": top, "show": list(show), "init": "zero" if init_zero else "x (undefined)",
+            "inputs_held_at_0": {p: ("steps without --set-at" if p in given_at else "all steps") for p in defaulted},
+            "steps": steps, "note": "step 1 = before the first clock edge; each later step = after one more edge"}
+
+def bin_to_text(b, radix="dec"):
+    if any(ch in "xXzZ" for ch in b):
+        return "x" if all(ch in "xX" for ch in b) else b
+    v = int(b, 2)
+    return {"dec": str(v), "hex": format(v, "X"), "bin": b}[radix]
+
+def wave_svg(sim, num, title, radix="dec", clock="clk"):
+    """Timing diagram in the board's classes (w, t, ts, bad). One column per step,
+    clock on top, 1-bit signals as levels, buses as segments with their value."""
+    steps, show = sim["steps"], sim["show"]
+    x0, top, rh = 80, 36, 34
+    cw = max(20, min(60, (500 - x0) // max(1, len(steps))))
+    rows = [clock] + list(show)
+    h = top + rh * len(rows) + 10
+    o = [f'<svg width="100%" viewBox="0 0 510 {h}" xmlns="http://www.w3.org/2000/svg" role="img">',
+         f'<title>Görsel {_esc(num)}</title>',
+         f'<text class="th" x="8" y="20">Görsel {_esc(num)} · {_esc(title)}</text>']
+    for r, name in enumerate(rows):
+        yb = top + rh * r + rh - 8; yt = yb - 16
+        o.append(f'<text class="ts" x="8" y="{yb - 4}">{_esc(name)}</text>')
+        if r == 0:   # clock: a rising edge on every step boundary, where the values change
+            d = f"M{x0},{yb} L{x0 + cw},{yb}"
+            for i in range(1, len(steps)):
+                xa = x0 + i * cw
+                d += f" L{xa},{yt} L{xa + cw // 2},{yt} L{xa + cw // 2},{yb} L{xa + cw},{yb}"
+            o.append(f'<path class="w" d="{d}"/>')
+            continue
+        for i, st in enumerate(steps):
+            xa, xb = x0 + i * cw, x0 + (i + 1) * cw
+            b = st.get(name, "")
+            if not b: continue
+            if any(ch in "xX" for ch in b):
+                o.append(f'<rect class="bad" x="{xa}" y="{yt}" width="{cw}" height="16"/>')
+                o.append(f'<text class="badt ts" x="{xa + cw / 2}" y="{yb - 4}" text-anchor="middle">x</text>')
+            elif len(b) == 1:
+                y = yt if b == "1" else yb
+                o.append(f'<path class="w" d="M{xa},{y} L{xb},{y}"/>')
+                prev = steps[i - 1].get(name, "") if i else ""
+                if prev in ("0", "1") and prev != b:
+                    o.append(f'<path class="w" d="M{xa},{yt} L{xa},{yb}"/>')
+            else:
+                o.append(f'<path class="w" d="M{xa + 3},{yt} L{xb - 3},{yt} L{xb},{yt + 8} L{xb - 3},{yb} '
+                         f'L{xa + 3},{yb} L{xa},{yt + 8} Z"/>')
+                o.append(f'<text class="ts" x="{xa + cw / 2}" y="{yb - 4}" text-anchor="middle">{_esc(bin_to_text(b, radix))}</text>')
+    o.append("</svg>")
+    return "\n".join(o)
+
+def cmd_hdl(a):
+    if a.hdl_cmd == "synth":
+        r = hdl_synth(a.file, a.top)
+    else:
+        try:
+            r = hdl_sim(a.file, a.top, a.cycles, [s.strip() for s in a.show.split(",") if s.strip()],
+                        a.set or [], a.set_at or [], a.init_zero)
+        except ValueError as e:
+            r = {"error": str(e)}
+        if "error" not in r and a.out_svg:
+            svg = wave_svg(r, a.num or "?", a.title or r["top"], a.radix, a.clock)
+            with open(a.out_svg, "w", encoding="utf-8") as f: f.write(svg)
+            r["svg"] = a.out_svg
+            r["svglint"] = svglint(svg)["problems"]
+    print(json.dumps(r, ensure_ascii=False, indent=1))
+    return 1 if "error" in r else 0
 
 # ---------------------------------------------------------------- selftest (decision 11.6)
 def fixture_model(base, case):
@@ -580,10 +796,18 @@ def main():
     pm = s.add_parser("planmap"); pm.add_argument("--spec", required=True); pm.add_argument("--done", default="")
     pm.add_argument("--here", required=True); pm.add_argument("--num", required=True); pm.add_argument("--today", required=True)
     pm.add_argument("--label"); pm.add_argument("--out-html", default="planmap.html"); pm.add_argument("--out-svg", default="planmap.svg")
+    h = s.add_parser("hdl"); hs = h.add_subparsers(dest="hdl_cmd", required=True)
+    hy = hs.add_parser("synth"); hy.add_argument("file"); hy.add_argument("--top")
+    hm = hs.add_parser("sim"); hm.add_argument("file"); hm.add_argument("--top", required=True)
+    hm.add_argument("--cycles", type=int, default=8); hm.add_argument("--show", required=True)
+    hm.add_argument("--set", action="append"); hm.add_argument("--set-at", action="append")
+    hm.add_argument("--init-zero", action="store_true"); hm.add_argument("--out-svg"); hm.add_argument("--num")
+    hm.add_argument("--title"); hm.add_argument("--radix", choices=["dec", "hex", "bin"], default="dec")
+    hm.add_argument("--clock", default="clk")
     a = p.parse_args()
     rc = {"planmap": cmd_planmap, "calc": cmd_calc, "names": cmd_names, "svglint": cmd_svglint, "transition": cmd_transition,
           "maplint": cmd_maplint, "gate": cmd_gate, "metrics": cmd_metrics, "due": cmd_due,
-          "review": cmd_review, "selftest": cmd_selftest}[a.cmd](a)
+          "review": cmd_review, "selftest": cmd_selftest, "hdl": cmd_hdl}[a.cmd](a)
     sys.exit(rc or 0)
 
 if __name__ == "__main__":
