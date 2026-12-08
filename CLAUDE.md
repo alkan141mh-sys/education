@@ -14,7 +14,7 @@ Bu proje **öğrenme yöntemini** geliştirmek içindir; konu öğretimi (devre,
 ## Dosyalar
 | Dosya | Ne |
 |---|---|
-| `skill/scripts/edu_tools.py` | Deterministik yardımcılar: `calc`, `names`, `gate`, `transition`, `svglint`, `maplint`, `metrics`, `due`/`review`, `planmap`, `selftest` |
+| `skill/scripts/edu_tools.py` | Deterministik yardımcılar: `calc`, `names`, `gate`, `transition`, `svglint`, `maplint`, `metrics`, `due`/`review`, `planmap`, `hdl` (Verilog kâhini: `synth`, `sim`), `selftest` |
 | `names.json` | İsim kaydı (devre konusunun etiketleri ve anlamları) |
 | `map-region1.json` | Müfredat haritası, Bölge 1 (besleme yolu) |
 | `planmap-region1.json` | Bölge 1'in plan haritası tanımı (`planmap` için) |
@@ -26,11 +26,14 @@ Bu proje **öğrenme yöntemini** geliştirmek içindir; konu öğretimi (devre,
 
 ## Komutlar
 ```
-python skill/scripts/edu_tools.py selftest      # edu_tools.py veya names.json her değiştiğinde çalıştır; 43/43 ve "font": "Inter" beklenir
+python skill/scripts/edu_tools.py selftest      # edu_tools.py veya names.json her değiştiğinde çalıştır; 53/53 ve "font": "Inter" beklenir (Yosys yoksa 51/51, `skipped`: v9, v10)
 python skill/scripts/edu_tools.py calc "div(2.495, 10e3, 15e3)"
 python skill/scripts/edu_tools.py maplint map-region1.json --model <öğrenci-modeli>.json
+python skill/scripts/edu_tools.py hdl synth sayac.v --top cnt          # çıkarılan donanım: FF bitleri, latch, mux
+python skill/scripts/edu_tools.py hdl sim sayac.v --top cnt --show rst,q --set en=1 --set-at 1:rst=1 --out-svg w.svg --num V2.4
 ```
-Windows'ta Türkçe karakterler ve Ω için `PYTHONUTF8=1` gerekir; `.claude/settings.json` bunu ayarlıyor. Bağımlılık: `pip install -r requirements.txt` (yalnızca Pillow).
+`hdl` Yosys ister (`pip install yowasp-yosys`; pip sürümünde `sim` komutu yok, araç `sat -seq` kullanır). Verilen girişler dışındaki girişler 0'da tutulur; sıfırlanmayan yazmaçlar `x` başlar. Tasarım: `claude/verilog-tasarim.md` (8 Aralık).
+Windows'ta Türkçe karakterler ve Ω için `PYTHONUTF8=1` gerekir; `.claude/settings.json` bunu ayarlıyor. Bağımlılık: `pip install -r requirements.txt` (Pillow; Verilog için isteğe bağlı `yowasp-yosys`).
 
 ## Bilinmesi gerekenler
 - `skill/SKILL.md` claude.ai'ye bağlı: proje belgelerini `project_read`/`project_write` ile, öğrenci modelini ve panoyu artifact veritabanından (`db_get`, `db_write`) okuyor. Claude Code'da bunların karşılığı henüz tasarlanmadı. Bu yüzden skill şimdilik `.claude/skills/` altında değil, yalnızca kaynak olarak duruyor.
