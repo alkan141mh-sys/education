@@ -151,14 +151,34 @@ def code_identifiers(text):
             out.append((b.start(1) + m.start(), b.start(1) + m.end(), m.group(0)))
     return out
 
+PORT_DIR_RE = re.compile(r"\b(?:input|output|inout)\b")
+PORT_SKIP = {"wire", "reg", "logic", "signed", "unsigned", "integer", "input", "output", "inout"}
+
+def declared_ports(text):
+    """Port names declared inside fenced verilog blocks (ANSI 'module m(input a, output reg [3:0] q)'
+    or 'input a, b;'). 8 Dec decision: a name declared in the excerpt's own port list counts as
+    defined in place, so it needs no registry entry and doesn't count against a unit's names."""
+    ports = set()
+    for b in CODE_BLOCK_RE.finditer(text):
+        body = VLOG_BLANK_RE.sub(lambda m: " " * len(m.group(0)), b.group(1))
+        body = re.sub(r"\[[^\]]*\]", " ", body)   # ranges like [WIDTH-1:0]
+        for m in PORT_DIR_RE.finditer(body):
+            chunk = re.split(r"[;)]|\b(?:input|output|inout)\b", body[m.end():], maxsplit=1)[0]
+            for part in chunk.split(","):
+                toks = [t for t in VLOG_IDENT_RE.findall(part) if t not in PORT_SKIP]
+                if toks: ports.add(toks[-1])
+    return ports
+
 def check_names(model, reg, text, allowed_extra=()):
     """unknown: registry ids he doesn't know; ambiguous: a spelling shared by several ids;
     unlisted: label-like words in no registry entry and not general vocabulary."""
     known, general = known_set(model)
     known |= set(allowed_extra)
+    ports = declared_ports(text)
     found, taken = find_names(reg, text)
     unknown, ambiguous = set(), {}
     for s, ids, _, _ in found:
+        if s in ports: continue
         if len(ids) > 1:
             ambiguous[s] = {"ids": ids, "known": [i for i in ids if i in known]}
         elif ids[0] not in known:
@@ -170,7 +190,7 @@ def check_names(model, reg, text, allowed_extra=()):
         unlisted.add(m.group(0))
     for start, end, tok in code_identifiers(text):
         if any(start < e and end > b for b, e in taken): continue
-        if tok in general: continue
+        if tok in general or tok in ports: continue
         unlisted.add(tok)
     return {"unknown_names": sorted(unknown), "ambiguous": ambiguous, "unlisted": sorted(unlisted),
             "general_from": "model" if model.get("general_names") else "fallback"}
