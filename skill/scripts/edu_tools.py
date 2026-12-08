@@ -718,8 +718,35 @@ def cmd_selftest(a):
                 if "add_intro_name" in m: u.setdefault("introduces", {}).setdefault("names", {})[m["add_intro_name"][0]] = m["add_intro_name"][1]
         r = maplint(mp, fixture_model(T["model"], c), reg)
         check(c["id"], len(r["problems"]), c["expect_problems"])
+    skipped = []
+    V = T.get("verilog")
+    if V:   # own registry and model (8 Dec): independent of the subject's names.json
+        vreg = {"entries": V["registry"]["names"], "spell_ids": {}, "ids": {e["id"] for e in V["registry"]["names"]}}
+        for e in V["registry"]["names"]:
+            for sp in e["spell"]: vreg["spell_ids"].setdefault(sp, []).append((e["id"], False))
+        for c in V["names"]:
+            r = check_names(fixture_model(V["model"], c), vreg, c["text"])
+            got = {"unknown": r["unknown_names"], "ambiguous": sorted(r["ambiguous"]), "unlisted": r["unlisted"]}
+            check(c["id"], got, {k: sorted(c["expect"].get(k, [])) for k in ("unknown", "ambiguous", "unlisted")})
+        for c in V["gate"]:
+            r = gate(V["model"], vreg, c["text"], prev="x", new="x")
+            check(c["id"], c["expect_check"] in r["checks"], True)
+        for c in V["maplint"]:
+            check(c["id"], len(maplint(c["map"], fixture_model(V["model"], c), vreg)["problems"]), c["expect_problems"])
+        for c in V["hdl"]:
+            if not yosys_cmd():
+                skipped.append(c["id"]); continue
+            with tempfile.TemporaryDirectory() as d:
+                src = os.path.join(d, "t.v")
+                with open(src, "w", encoding="utf-8") as f: f.write(c["src"])
+                if c["kind"] == "synth":
+                    r = hdl_synth(src, c["top"])
+                    check(c["id"], {k: r.get(k) for k in c["expect"]}, c["expect"])
+                else:
+                    r = hdl_sim(src, c["top"], c["cycles"], c["show"], c.get("set", []), c.get("set_at", []))
+                    check(c["id"], [bin_to_text(st["q"]) for st in r.get("steps", [])], c["expect_q"])
     font = font_measurer(a.font_dir)[1]
-    print(json.dumps({"passed": total - len(fails), "total": total, "font": font, "failures": fails},
+    print(json.dumps({"passed": total - len(fails), "total": total, "skipped": skipped, "font": font, "failures": fails},
                      ensure_ascii=False, indent=1))
     return 1 if fails else 0
 

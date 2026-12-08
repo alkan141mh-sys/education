@@ -26,7 +26,7 @@ Bu proje **öğrenme yöntemini** geliştirmek içindir; konu öğretimi (devre,
 
 ## Komutlar
 ```
-python skill/scripts/edu_tools.py selftest      # edu_tools.py veya names.json her değiştiğinde çalıştır; 43/43 ve "font": "Inter" beklenir
+python skill/scripts/edu_tools.py selftest      # edu_tools.py veya names.json her değiştiğinde çalıştır; 53/53 ve "font": "Inter" beklenir (Yosys yoksa 51/51, `skipped`: v9, v10)
 python skill/scripts/edu_tools.py calc "div(2.495, 10e3, 15e3)"
 python skill/scripts/edu_tools.py maplint map-region1.json --model <öğrenci-modeli>.json
 python skill/scripts/edu_tools.py hdl synth sayac.v --top cnt          # çıkarılan donanım: FF bitleri, latch, mux
